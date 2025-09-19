@@ -1,0 +1,756 @@
+# app_futbol_mejorado.py
+
+import os
+import threading
+import tkinter as tk
+from tkinter import ttk, messagebox
+from io import BytesIO
+from PIL import Image, ImageTk
+import requests
+import pandas as pd
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_absolute_error
+import joblib
+import logging
+import time
+
+# ---------------------------
+# Configuración
+# ---------------------------
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("futbol")
+
+DATA_URL = "https://www.football-data.co.uk/mmz4281/2425/all-euro-data-2024-2025.xlsx"
+MODEL_DIR = "models_cache"
+DATA_CACHE_DIR = "data_cache"
+os.makedirs(MODEL_DIR, exist_ok=True)
+os.makedirs(DATA_CACHE_DIR, exist_ok=True)
+
+LEAGUES = {
+    "E0": "England Premier",
+    "E1": "England Championship",
+    "E2": "England League 1",
+    "E3": "England League 2",
+    "EC": "England Conference",
+    "SC0": "Scotland Premier",
+    "SC1": "Scotland Championship",
+    "SC2": "Scotland League 1",
+    "SC3": "Scotland League 2",
+    "D1": "Germany Bundesliga 1",
+    "D2": "Germany Bundesliga 2",
+    "SP1": "Spain Primera Division",
+    "SP2": "Spain Segunda Division",
+    "I1": "Italy Serie A",
+    "I2": "Italy Serie B",
+    "F1": "France Ligue 1",
+    "F2": "France Ligue 2",
+    "B1": "Belgium Jupiler League",
+    "N1": "Netherlands Ere Divisie",
+    "P1": "Portugal La Liga Primeira",
+    "T1": "Turkey Super Lig",
+    "G1": "Greece Super League",
+
+}
+
+# Usamos las URLs PNG que nos diste para algunos equipos
+LOGOS_URLS = {
+    "Real Madrid": "https://w7.pngwing.com/pngs/957/787/png-transparent-real-madrid-c-f-fc-barcelona-manchester-united-f-c-logo-realmadrid-s-real-madrid-logo-sticker-madrid-stock-photography-thumbnail.png",
+    "Barcelona": "https://w7.pngwing.com/pngs/1007/715/png-transparent-fcb-logo-fc-barcelona-museum-uefa-champions-league-fc-barcelona-basquet-copa-del-rey-fc-barcelona-logo-text-logo-football-team-thumbnail.png",
+    "Arsenal": "https://logo.clearbit.com/arsenal.com",
+    "Aston Villa": "https://logo.clearbit.com/avfc.co.uk",
+    "Barcelona": "https://logo.clearbit.com/fcbarcelona.com",
+    "Bayern Munich": "https://logo.clearbit.com/fcbayern.com",
+    "Chelsea": "https://logo.clearbit.com/chelseafc.com",
+    "Inter": "https://logo.clearbit.com/inter.it",
+    "Juventus": "https://logo.clearbit.com/juventus.com",
+    "Liverpool": "https://logo.clearbit.com/liverpoolfc.com",
+    "Man City": "https://logo.clearbit.com/mancity.com",
+    "Man United": "https://logo.clearbit.com/manutd.com",
+    "Milan": "https://logo.clearbit.com/acmilan.com",
+    "PSG": "https://logo.clearbit.com/psg.fr",
+    "Real Madrid": "https://logo.clearbit.com/realmadrid.com",
+    "Tottenham": "https://logo.clearbit.com/tottenhamhotspur.com",
+    "default": "https://logo.clearbit.com/fifa.com"
+
+    # agrega más si quieres...
+}
+
+# Estadísticas a usar
+STATS_TO_PREDICT = {
+    "Goles": ("FTHG", "FTAG"),
+    "Tiros": ("HS", "AS"),
+    "Tiros a Puerta": ("HST", "AST"),
+    "Faltas": ("HF", "AF"),
+    "Corners": ("HC", "AC"),
+    "Tarjetas Amarillas": ("HY", "AY"),
+    "Tarjetas Rojas": ("HR", "AR"),
+}
+
+# Globals
+dfs = {}         # hoja por liga code -> DataFrame
+models = {}      # models[league_code][stat_name] = model
+accuracies = {}  # accuracies[league_code][stat_name] = float
+image_cache = {} # url -> PhotoImage to avoid re-download & GC
+
+# ---------------------------
+# Utilidades
+# ---------------------------
+def safe_date_format(date_value):
+    try:
+        fecha = pd.to_datetime(date_value, errors="coerce")
+        return fecha.strftime("%d-%m-%Y") if pd.notna(fecha) else "Desconocida"
+    except Exception:
+        return "Desconocida"
+
+def descargar_excel_con_cache(url, cache_secs=3600):
+    """Descarga el Excel y lo guarda en cache local. Si existe y es reciente, lo usa."""
+    cache_file = os.path.join(DATA_CACHE_DIR, "fut_data.xlsx")
+    # usar cache si es reciente
+    if os.path.exists(cache_file):
+        age = time.time() - os.path.getmtime(cache_file)
+        if age < cache_secs:
+            try:
+                logger.info("Usando excel en caché")
+                return pd.read_excel(cache_file, sheet_name=None)
+            except Exception:
+                logger.warning("Cache corrupto, re-descargando")
+    # descargar
+    try:
+        logger.info("Descargando excel remoto...")
+        resp = requests.get(url, timeout=30)
+        resp.raise_for_status()
+        with open(cache_file, "wb") as f:
+            f.write(resp.content)
+        return pd.read_excel(BytesIO(resp.content), sheet_name=None)
+    except Exception as e:
+        logger.error("Error descargando excel: %s", e)
+        # intentar cargar cache si existe
+        if os.path.exists(cache_file):
+            try:
+                return pd.read_excel(cache_file, sheet_name=None)
+            except Exception:
+                return {}
+        return {}
+
+def get_photo_from_url(url, size=(56,56)):
+    """Descarga imagen PNG/JPG a PhotoImage (caché). Retorna None on fail."""
+    if not url:
+        return None
+    # cache key: url + size
+    key = f"{url}|{size}"
+    if key in image_cache:
+        return image_cache[key]
+    try:
+        headers = {"User-Agent": "Mozilla/5.0"}
+        resp = requests.get(url, timeout=8, headers=headers)
+        resp.raise_for_status()
+        img = Image.open(BytesIO(resp.content)).convert("RGBA")
+        img = img.resize(size, Image.LANCZOS)
+        photo = ImageTk.PhotoImage(img)
+        image_cache[key] = photo
+        return photo
+    except Exception as e:
+        logger.debug("Error cargando imagen %s: %s", url, e)
+        return None
+
+# ---------------------------
+# Modelos
+# ---------------------------
+def model_path_for(league_code, stat_name):
+    safe = f"{league_code}__{stat_name.replace(' ', '_')}.joblib"
+    return os.path.join(MODEL_DIR, safe)
+
+def save_model(league_code, stat_name, model, accuracy):
+    p = model_path_for(league_code, stat_name)
+    try:
+        joblib.dump({"model": model, "accuracy": float(accuracy)}, p)
+    except Exception as e:
+        logger.warning("No se pudo guardar modelo %s: %s", p, e)
+
+def load_model(league_code, stat_name):
+    p = model_path_for(league_code, stat_name)
+    if not os.path.exists(p):
+        return None
+    try:
+        payload = joblib.load(p)
+        return payload.get("model"), float(payload.get("accuracy", 0.0))
+    except Exception as e:
+        logger.warning("Error cargando modelo %s: %s", p, e)
+        return None
+
+def train_models_for_df(df, league_code):
+    """Entrena RandomForest por cada estadística disponible y guarda en disco."""
+    local_models = {}
+    local_acc = {}
+    for stat, (col_l, col_v) in STATS_TO_PREDICT.items():
+        if col_l not in df.columns or col_v not in df.columns:
+            continue
+        X_df = df[[col_l, col_v]].dropna()
+        if len(X_df) < 12:
+            continue
+        y = (X_df[col_l] + X_df[col_v]).values
+        X = X_df.values
+        try:
+            X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+            if len(X_train) < 10: 
+                continue
+            model = RandomForestRegressor(n_estimators=80, random_state=42, n_jobs=-1)
+            model.fit(X_train, y_train)
+            pred = model.predict(X_test)
+            mae = mean_absolute_error(y_test, pred)
+            mean_y = np.mean(y_test) if len(y_test) else 0.0
+            acc = max(0.0, min(100.0, (1 - mae / mean_y) * 100)) if mean_y>0 else 0.0
+            local_models[stat] = model
+            local_acc[stat] = acc
+            save_model(league_code, stat, model, acc)
+            logger.info("Entrenado %s para %s (acc %.2f%%)", stat, league_code, acc)
+        except Exception as e:
+            logger.warning("Fallo entrenando %s: %s", stat, e)
+            continue
+    return local_models, local_acc
+
+# ---------------------------
+# Cálculos y heurísticas
+# ---------------------------
+def calcular_desempeno_con_detalles(df, team, home_col='FTHG', away_col='FTAG'):
+    """Devuelve lista de hasta 5 tuplas (r,gf,ga,fecha,home,away) del equipo, último primero"""
+    rows = df[(df['HomeTeam']==team) | (df['AwayTeam']==team)].tail(5)
+    out = []
+    for _, m in rows.iterrows():
+        date = safe_date_format(m.get("Date"))
+        if m.get('HomeTeam') == team:
+            gf = m.get(home_col, 0); ga = m.get(away_col, 0)
+            opp = m.get('AwayTeam')
+            home = m.get('HomeTeam'); away = m.get('AwayTeam')
+        else:
+            gf = m.get(away_col, 0); ga = m.get(home_col, 0)
+            opp = m.get('HomeTeam')
+            home = m.get('HomeTeam'); away = m.get('AwayTeam')
+        if pd.isna(gf) or pd.isna(ga):
+            continue
+        if gf > ga: r = "V"
+        elif gf < ga: r = "D"
+        else: r = "E"
+        out.append((r, int(gf), int(ga), date, home, away))
+    return out[::-1]
+
+def calcular_lineas_reales(df, home_team, away_team, tipo):
+    try:
+        home_matches = df[(df['HomeTeam'] == home_team) | (df['AwayTeam'] == home_team)].tail(20)
+        away_matches = df[(df['HomeTeam'] == away_team) | (df['AwayTeam'] == away_team)].tail(20)
+        all_matches = pd.concat([home_matches, away_matches]).drop_duplicates()
+        if all_matches.empty:
+            return {}
+        if tipo == "goles":
+            col_l, col_v = 'FTHG', 'FTAG'
+            limites = [0.5,1.5,2.5,3.5,4.5]
+            titulo = "Goles"
+        else:
+            col_l, col_v = 'HC','AC'
+            limites = [8.5,9.5,10.5,11.5,12.5]
+            titulo = "Corners"
+        all_matches = all_matches.dropna(subset=[col_l, col_v])
+        if all_matches.empty:
+            return {}
+        totals = (all_matches[col_l] + all_matches[col_v]).tolist()
+        results = {}
+        for lim in limites:
+            pct = (sum(1 for t in totals if t > lim) / len(totals) * 100) if totals else 0
+            results[f"{titulo} {lim}"] = f"{pct:.0f}%"
+        return results
+    except Exception as e:
+        logger.warning("Error calcular_lineas_reales: %s", e)
+        return {}
+
+def predecir_consejo(total_home_goals, total_away_goals):
+    total = total_home_goals + total_away_goals
+    both = total_home_goals>0 and total_away_goals>0
+    if total_home_goals > total_away_goals:
+        if total>3.5: return "Gana Local y Más de 3.5 Goles"
+        if total>2.5: return "Gana Local y Ambos Anotan" if both else "Gana Local y Más de 2.5 Goles"
+        return "Gana Local y Menos de 2.5 Goles"
+    elif total_home_goals < total_away_goals:
+        if total>3.5: return "Gana Visitante y Más de 3.5 Goles"
+        if total>2.5: return "Gana Visitante y Ambos Anotan" if both else "Gana Visitante y Más de 2.5 Goles"
+        return "Gana Visitante y Menos de 2.5 Goles"
+    else:
+        if total>2.5: return "Empate y Más de 2.5 Goles"
+        return "Empate y Menos de 2.5 Goles"
+
+def predecir_resultado_1re_mitad(th, ta):
+    fh_home = round(max(0, th*0.4))
+    fh_away = round(max(0, ta*0.4))
+    return f"{fh_home}-{fh_away} al descanso"
+
+# ---------------------------
+# UI helpers: Tooltip
+# ---------------------------
+class Tooltip:
+    def __init__(self, widget, text):
+        self.widget = widget
+        self.text = text
+        self.tw = None
+        widget.bind("<Enter>", self.show)
+        widget.bind("<Leave>", self.hide)
+
+    def show(self, event=None):
+        if self.tw: return
+        x = self.widget.winfo_rootx() + 20
+        y = self.widget.winfo_rooty() + 20
+        self.tw = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.geometry(f"+{x}+{y}")
+        lbl = tk.Label(tw, text=self.text, background="lightyellow", relief="solid", borderwidth=1)
+        lbl.pack()
+
+    def hide(self, event=None):
+        if self.tw:
+            try: self.tw.destroy()
+            except: pass
+            self.tw = None
+
+# ---------------------------
+# UI principal
+# ---------------------------
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Predictor de Fútbol - Mejorado")
+        self.root.minsize(980, 640)
+        aplicar_estilos(self.root)
+
+        # variables
+        self.league_var = tk.StringVar()
+        self.home_var = tk.StringVar()
+        self.away_var = tk.StringVar()
+
+        # construir UI
+        self.build_ui()
+        self.setup_bindings()
+
+    def build_ui(self):
+          # TOP en una sola fila
+        top = ttk.Frame(self.root)
+        top.pack(fill="x", padx=10, pady=8)
+    
+        # 1. Liga
+        ttk.Label(top, text="Liga:").grid(row=0, column=0, padx=5)
+        self.league_cb = ttk.Combobox(top, textvariable=self.league_var, values=list(LEAGUES.values()), state="readonly", width=25)
+        self.league_cb.grid(row=0, column=1, padx=5)
+    
+        # 2. Logo de Liga
+        self.league_logo_lbl = ttk.Label(top, text="[Liga]")
+        self.league_logo_lbl.grid(row=0, column=2, padx=5)
+    
+        # 3. Equipo Local
+        ttk.Label(top, text="Equipo Local:").grid(row=0, column=3, padx=5)
+        self.home_cb = ttk.Combobox(top, textvariable=self.home_var, state="readonly", width=20)
+        self.home_cb.grid(row=0, column=4, padx=5)
+        self.home_logo_lbl = ttk.Label(top, text="[Logo Local]")
+        self.home_logo_lbl.grid(row=0, column=5, padx=5)
+    
+        # 4. Equipo Visitante
+        ttk.Label(top, text="Equipo Visitante:").grid(row=0, column=6, padx=5)
+        self.away_cb = ttk.Combobox(top, textvariable=self.away_var, state="readonly", width=20)
+        self.away_cb.grid(row=0, column=7, padx=5)
+        self.away_logo_lbl = ttk.Label(top, text="[Logo Visitante]")
+        self.away_logo_lbl.grid(row=0, column=8, padx=5)
+    
+        # 5. Botón analizar
+        ttk.Button(top, text="🔍 Analizar", command=self.update_statistics, style="Accent.TButton").grid(row=0, column=9, padx=10)
+
+        # Result big
+        self.result_label = ttk.Label(self.root, text="Selecciona liga y equipos para analizar", style="Titulo.TLabel")
+        self.result_label.pack(pady=(10,2))
+        self.score_label = ttk.Label(self.root, text="", style="Subtitulo.TLabel")
+        self.score_label.pack(pady=(0,8))
+
+        # Performance frames (tarjetitas)
+        perf_container = ttk.Frame(self.root)
+        perf_container.pack(fill="x", padx=12, pady=6)
+        # Local
+        local_frame_box = ttk.LabelFrame(perf_container, text="Últimos 5 - Local")
+        local_frame_box.pack(side="left", fill="x", expand=True, padx=6)
+        self.home_perf_frame = ttk.Frame(local_frame_box)
+        self.home_perf_frame.pack(fill="x", padx=6, pady=6)
+        # Away
+        away_frame_box = ttk.LabelFrame(perf_container, text="Últimos 5 - Visitante")
+        away_frame_box.pack(side="left", fill="x", expand=True, padx=6)
+        self.away_perf_frame = ttk.Frame(away_frame_box)
+        self.away_perf_frame.pack(fill="x", padx=6, pady=6)
+
+        # Stats tree
+        stats_box = ttk.LabelFrame(self.root, text="Estadísticas detalladas")
+        stats_box.pack(fill="both", expand=True, padx=12, pady=8)
+        columns = ("Estadística","Prom Local","Prom Visit","Últ 5 Local","Últ 5 Visit","Predicción","Precisión")
+        self.stats_tree = ttk.Treeview(stats_box, columns=columns, show="headings", height=10)
+        for i,c in enumerate(columns):
+            self.stats_tree.heading(c, text=c)
+            self.stats_tree.column(c, anchor="center", width=110)
+        self.stats_tree.pack(fill="both", expand=True, padx=6, pady=6)
+
+        # Lines and summary
+        bottom = ttk.Frame(self.root)
+        bottom.pack(fill="x", padx=12, pady=6)
+
+        self.gol_lines_frame = ttk.LabelFrame(bottom, text="Línea de Goles")
+        self.gol_lines_frame.pack(side="left", fill="both", expand=True, padx=6)
+        self.corner_lines_frame = ttk.LabelFrame(bottom, text="Línea de Corners")
+        self.corner_lines_frame.pack(side="left", fill="both", expand=True, padx=6)
+
+        self.summary_frame = ttk.LabelFrame(bottom, text="Recomendaciones", width=300)
+        self.summary_frame.pack(side="left", fill="both", expand=True, padx=6)
+        self.ambos_lbl = ttk.Label(self.summary_frame, text="Ambos Anotan: N/A", style="Summary.TLabel")
+        self.ambos_lbl.pack(anchor="w", padx=8, pady=6)
+        self.consejo_lbl = ttk.Label(self.summary_frame, text="Consejo: N/A", style="Summary.TLabel", wraplength=260)
+        self.consejo_lbl.pack(anchor="w", padx=8, pady=6)
+        self.result1T_lbl = ttk.Label(self.summary_frame, text="Resultado 1T: N/A", style="Summary.TLabel")
+        self.result1T_lbl.pack(anchor="w", padx=8, pady=6)
+
+    def setup_bindings(self):
+        self.league_cb.bind("<<ComboboxSelected>>", lambda e: self.on_league_selected())
+        self.home_cb.bind("<<ComboboxSelected>>", lambda e: self.show_logos_async())
+        self.away_cb.bind("<<ComboboxSelected>>", lambda e: self.show_logos_async())
+
+    def on_league_selected(self):
+        # llenar equipos disponibles
+        league_name = self.league_var.get()
+        code = next((k for k,v in LEAGUES.items() if v==league_name), None)
+        if not code or code not in dfs:
+            messagebox.showwarning("Datos", "No hay datos para la liga seleccionada")
+            self.home_cb["values"] = []
+            self.away_cb["values"] = []
+            return
+        df = dfs[code]
+        teams = sorted(set(df['HomeTeam'].dropna()).union(set(df['AwayTeam'].dropna())))
+        self.home_cb["values"] = teams
+        self.away_cb["values"] = teams
+        # mostrar logo liga (intentar usar primer equipo logo si no hay)
+        self.update_league_logo(league_name)
+
+    def update_league_logo(self, league_name):
+        # no tenemos logos de liga específicos en esta versión; dejamos emoji
+        self.league_logo_lbl.config(text="🏆")
+
+    def show_logos_async(self):
+        # Mostrar logos de home y away usando URLs de LOGOS_URLS si existen
+        home = self.home_var.get()
+        away = self.away_var.get()
+        def set_logo(lbl, team):
+            if not team:
+                lbl.config(image="", text="")
+                return
+            url = LOGOS_URLS.get(team)
+            photo = None
+            if url:
+                photo = get_photo_from_url(url, size=(56,56))
+            # si no hay URL o falla, intentar usar a partir del nombre (no implementado)
+            if photo:
+                lbl.config(image=photo, text="")
+                # mantener ref
+                image_cache[f"lbl_{team}"] = photo
+            else:
+                lbl.config(image="", text="[Logo no disponible]")
+        if home:
+            threading.Thread(target=lambda: set_logo(self.home_logo_lbl, home), daemon=True).start()
+        else:
+            self.home_logo_lbl.config(image="", text="")
+        if away:
+            threading.Thread(target=lambda: set_logo(self.away_logo_lbl, away), daemon=True).start()
+        else:
+            self.away_logo_lbl.config(image="", text="")
+
+    def update_statistics(self):
+        # Validaciones
+        league_name = self.league_var.get()
+        home = self.home_var.get()
+        away = self.away_var.get()
+        if not league_name:
+            messagebox.showwarning("Faltante","Selecciona una liga.")
+            return
+        if not home or not away:
+            messagebox.showwarning("Faltante","Selecciona ambos equipos.")
+            return
+        if home == away:
+            messagebox.showerror("Error","Local y visitante no pueden ser iguales.")
+            return
+        league_code = next((k for k,v in LEAGUES.items() if v==league_name), None)
+        if not league_code or league_code not in dfs:
+            messagebox.showerror("Error","Datos de la liga no disponibles.")
+            return
+        df = dfs[league_code]
+
+        # limpiar UI previo
+        self.clear_ui()
+
+        # mostrar tarjetitas rendimiento
+        home_perf = calcular_desempeno_con_detalles(df, home)
+        away_perf = calcular_desempeno_con_detalles(df, away)
+        self._render_perf_cards(self.home_perf_frame, home_perf, team=home)
+        self._render_perf_cards(self.away_perf_frame, away_perf, team=away)
+
+        # llenar tabla y predicciones
+        total_home_goals, total_away_goals = self._calculate_and_fill_stats(df, league_code, home, away)
+
+        # mostrar puntuaciones y consejos
+        self._show_results_and_recommendations(total_home_goals, total_away_goals)
+
+        # líneas de apuestas
+        goles_lines = calcular_lineas_reales(df, home, away, "goles")
+        corners_lines = calcular_lineas_reales(df, home, away, "corners")
+        self._render_lines(self.gol_lines_frame, goles_lines, title="Probabilidad Goles")
+        self._render_lines(self.corner_lines_frame, corners_lines, title="Probabilidad Corners")
+
+        # logos
+        self.show_logos_async()
+
+    def clear_ui(self):
+        for ch in self.stats_tree.get_children():
+            self.stats_tree.delete(ch)
+        for w in self.home_perf_frame.winfo_children():
+            w.destroy()
+        for w in self.away_perf_frame.winfo_children():
+            w.destroy()
+        for w in self.gol_lines_frame.winfo_children():
+            w.destroy()
+        for w in self.corner_lines_frame.winfo_children():
+            w.destroy()
+        self.result_label.config(text="")
+        self.score_label.config(text="")
+        self.ambos_lbl.config(text="Ambos Anotan: N/A", foreground="black")
+        self.consejo_lbl.config(text="Consejo: N/A")
+        self.result1T_lbl.config(text="Resultado 1T: N/A")
+
+    def _render_perf_cards(self, parent, results, team=None):
+        # results: list of (r,gf,ga,date,home,away)
+        for w in parent.winfo_children(): w.destroy()
+        if not results:
+            ttk.Label(parent, text="No hay datos").pack()
+            return
+        for (r,gf,ga,date,home,away) in results:
+            color = {"V":"#2ecc71","D":"#e74c3c","E":"#3498db"}.get(r,"#95a5a6")
+            card = tk.Label(parent, text=r, bg=color, fg="white", width=3, font=("Segoe UI",11,"bold"), padx=6, pady=6)
+            card.pack(side="left", padx=6)
+            Tooltip(card, f"{home} {gf}-{ga} {away} ({date})")
+
+    def _calculate_and_fill_stats(self, df, league_code, home, away):
+        total_home_goals = 0.0
+        total_away_goals = 0.0
+        for stat, (col_l, col_a) in STATS_TO_PREDICT.items():
+            # promedios
+            l_avg = self._get_mean(df, home, col_l, is_home=True)
+            v_avg = self._get_mean(df, away, col_a, is_home=False)
+            last5_l = self._get_last5_mean(df, home, col_l, True)
+            last5_v = self._get_last5_mean(df, away, col_a, False)
+            prediction = None
+            accuracy = None
+            # intentar cargar modelo
+            if league_code in models and stat in models[league_code] and l_avg is not None and v_avg is not None:
+                try:
+                    model = models[league_code][stat]
+                    prediction = model.predict([[l_avg, v_avg]])[0]
+                    accuracy = accuracies.get(league_code, {}).get(stat, 0.0)
+                except Exception as e:
+                    logger.debug("Pred fail %s: %s", stat, e)
+                    prediction = None
+            else:
+                # fallback simple (media de medias)
+                if l_avg is not None and v_avg is not None:
+                    prediction = (l_avg + v_avg)
+                    accuracy = 0.0
+            # insertar fila
+            def fmt(x):
+                return f"{x:.2f}" if (isinstance(x,(int,float)) and not np.isnan(x)) else "N/A"
+            self.stats_tree.insert("", "end", values=(
+                stat,
+                fmt(l_avg),
+                fmt(v_avg),
+                fmt(last5_l),
+                fmt(last5_v),
+                fmt(prediction) if prediction is not None else "N/A",
+                f"{accuracy:.1f}%" if accuracy is not None else "N/A"
+            ))
+            # acumular goles
+            if stat == "Goles" and prediction is not None:
+                if l_avg is not None and v_avg is not None and (l_avg+v_avg)>0:
+                    hf = l_avg/(l_avg+v_avg)
+                    af = v_avg/(l_avg+v_avg)
+                    total_home_goals = round(prediction * hf, 1)
+                    total_away_goals = round(prediction * af, 1)
+        return total_home_goals, total_away_goals
+
+    def _get_mean(self, df, team, col, is_home=True):
+        try:
+            if is_home:
+                s = df[df['HomeTeam']==team][col].dropna()
+            else:
+                s = df[df['AwayTeam']==team][col].dropna()
+            return float(s.mean()) if not s.empty else None
+        except Exception:
+            return None
+
+    def _get_last5_mean(self, df, team, col, is_home=True):
+        try:
+            if is_home:
+                s = df[df['HomeTeam']==team].tail(5)[col].dropna()
+            else:
+                s = df[df['AwayTeam']==team].tail(5)[col].dropna()
+            return float(s.mean()) if not s.empty else None
+        except Exception:
+            return None
+
+    def _show_results_and_recommendations(self, th, ta):
+        if th>ta:
+            txt = f"Predicción: Gana {self.home_var.get()}"
+        elif th<ta:
+            txt = f"Predicción: Gana {self.away_var.get()}"
+        else:
+            txt = "Predicción: Empate"
+        self.result_label.config(text=txt)
+        self.score_label.config(text=f"Marcador estimado: {round(th)} - {round(ta)}")
+
+        ambos = "SÍ" if th>0 and ta>0 else "NO"
+        self.ambos_lbl.config(text=f"Ambos Anotan: {ambos}", foreground="green" if ambos=="SÍ" else "red")
+        self.consejo_lbl.config(text=f"Consejo: {predecir_consejo(th,ta)}")
+        self.result1T_lbl.config(text=f"Resultado 1T: {predecir_resultado_1re_mitad(th,ta)}")
+
+    def _render_lines(self, parent, data_dict, title="Líneas"):
+        for w in parent.winfo_children(): w.destroy()
+        if not data_dict:
+            ttk.Label(parent, text="No hay datos").pack(padx=6, pady=6)
+            return
+        # crear tabla simple
+        headers = list(data_dict.keys())
+        values = [data_dict[h] for h in headers]
+        header_frame = ttk.Frame(parent)
+        header_frame.pack(fill="x", pady=(4,0))
+        val_frame = ttk.Frame(parent)
+        val_frame.pack(fill="x", pady=(2,6))
+        for h in headers:
+            ttk.Label(header_frame, text=h, anchor="center", width=12, style="Subtitulo.TLabel").pack(side="left", padx=2, expand=True)
+        for v in values:
+            ttk.Label(val_frame, text=v, anchor="center", width=12).pack(side="left", padx=2, expand=True)
+
+# ---------------------------
+# Estilos (único lugar)
+# ---------------------------
+def aplicar_estilos(root):
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+    root.configure(bg="#f4f4f4")
+    style.configure("Titulo.TLabel", font=("Segoe UI", 14, "bold"), foreground="#2c3e50")
+    style.configure("Subtitulo.TLabel", font=("Segoe UI", 10, "bold"), foreground="#34495e")
+    style.configure("Summary.TLabel", font=("Segoe UI", 9, "bold"), background="#e9ecef")
+    style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"))
+    style.configure("Treeview", rowheight=24, font=("Segoe UI", 9))
+
+# ---------------------------
+# Inicialización y carga (ocultar root mientras carga)
+# ---------------------------
+def initialize_and_train_all():
+    global dfs, models, accuracies
+    try:
+        dfs = descargar_excel_con_cache(DATA_URL)
+        # suavizar keys: muchas hojas vienen con códigos; nos quedamos con los que tengamos mapeados
+        # ya vienen como e.g. 'SP1', 'E0', etc.
+        models = {}
+        accuracies = {}
+        for code, df in list(dfs.items()):
+            if code not in LEAGUES:
+                continue
+            if not isinstance(df, pd.DataFrame):
+                continue
+            # validar columnas
+            if 'FTHG' not in df.columns or 'FTAG' not in df.columns:
+                continue
+            df = df.dropna(subset=['FTHG','FTAG'])
+            dfs[code] = df
+            # intentar cargar modelos desde disco
+            loaded_models = {}
+            loaded_acc = {}
+            for stat in STATS_TO_PREDICT.keys():
+                v = load_model(code, stat)
+                if v:
+                    mdl, acc = v
+                    loaded_models[stat] = mdl
+                    loaded_acc[stat] = acc
+            if loaded_models:
+                models[code] = loaded_models
+                accuracies[code] = loaded_acc
+                logger.info("Modelos cargados desde disco para %s", code)
+            else:
+                logger.info("Entrenando modelos para %s ...", code)
+                tr, ta = train_models_for_df(df, code)
+                models[code] = tr
+                accuracies[code] = ta
+                logger.info("Modelos entrenados para %s (%d stats)", code, len(tr))
+        return True
+    except Exception as e:
+        logger.error("Error initialize_and_train_all: %s", e)
+        return False
+
+# ---------------------------
+# Main
+# ---------------------------
+def main():
+    root = tk.Tk()
+    aplicar_estilos(root)
+    # ocultar root hasta que todo esté listo
+    root.withdraw()
+
+    # ventana de progreso (Toplevel)
+    progress = tk.Toplevel(root)
+    progress.title("Cargando datos y entrenando modelos...")
+    progress.geometry("420x110")
+    progress.resizable(False, False)
+    ttk.Label(progress, text="Descargando datos y entrenando modelos (puede tardar unos segundos)...").pack(padx=16, pady=12)
+    pb = ttk.Progressbar(progress, mode="indeterminate")
+    pb.pack(fill="x", padx=12, pady=6)
+    pb.start(20)
+    # centrar progress
+    progress.update_idletasks()
+    x = (root.winfo_screenwidth()-progress.winfo_width())//2
+    y = (root.winfo_screenheight()-progress.winfo_height())//2
+    progress.geometry(f"+{x}+{y}")
+
+    def on_done(success):
+        try:
+            pb.stop()
+            progress.destroy()
+        except:
+            pass
+        if not success:
+            messagebox.showerror("Error", "No se pudieron cargar los datos. Revisa tu conexión.")
+            root.destroy()
+            return
+        # ya cargado: mostrar ventana principal
+        root.deiconify()
+        app = App(root)
+        # rellenar combobox de ligas con las disponibles (intersectadas con dfs)
+        available = [LEAGUES[k] for k in dfs.keys() if k in LEAGUES]
+        if available:
+            app.league_cb['values'] = available
+        else:
+            app.league_cb['values'] = list(LEAGUES.values())
+        # centrar ventana principal aproximado
+        root.update_idletasks()
+        w = root.winfo_width(); h = root.winfo_height()
+        x = (root.winfo_screenwidth()-w)//2; y = (root.winfo_screenheight()-h)//2
+        root.geometry(f"+{x}+{y}")
+
+    # cargar en hilo
+    def worker():
+        ok = initialize_and_train_all()
+        # llamar on_done en hilo principal
+        root.after(0, lambda: on_done(ok))
+    threading.Thread(target=worker, daemon=True).start()
+
+    root.mainloop()
+
+if __name__ == "__main__":
+    main()

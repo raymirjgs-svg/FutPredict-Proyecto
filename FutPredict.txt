@@ -1,0 +1,680 @@
+# FutPredict/FutPredict.py
+"""Predictor de Fútbol con Machine Learning - Reflex"""
+
+import reflex as rx
+from rxconfig import config
+import pandas as pd
+import requests
+from io import BytesIO
+import os
+import time
+import logging
+import asyncio
+from typing import List, Dict, Any
+import numpy as np
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_absolute_error
+
+# Configuración
+logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+logger = logging.getLogger("futbol")
+
+DATA_URL = "https://www.football-data.co.uk/mmz4281/2425/all-euro-data-2025-2026.xlsx"
+DATA_CACHE_DIR = "data_cache"
+os.makedirs(DATA_CACHE_DIR, exist_ok=True)
+
+LEAGUES = {
+    "E0": "England Premier",
+    "E1": "England Championship",
+    "E2": "England League 1",
+    "E3": "England League 2",
+    "EC": "England Conference",
+    "SC0": "Scotland Premier",
+    "SC1": "Scotland Championship",
+    "SC2": "Scotland League 1",
+    "SC3": "Scotland League 2",
+    "D1": "Germany Bundesliga 1",
+    "D2": "Germany Bundesliga 2",
+    "SP1": "Spain Primera Division",
+    "SP2": "Spain Segunda Division",
+    "I1": "Italy Serie A",
+    "I2": "Italy Serie B",
+    "F1": "France Ligue 1",
+    "F2": "France Ligue 2",
+    "B1": "Belgium Jupiler League",
+    "N1": "Netherlands Ere Divisie",
+    "P1": "Portugal La Liga Primeira",
+    "T1": "Turkey Super Lig",
+    "G1": "Greece Super League",
+}
+
+STATS_TO_PREDICT = {
+    "Goles": ("FTHG", "FTAG"),
+    "Tiros": ("HS", "AS"),
+    "Tiros a Puerta": ("HST", "AST"),
+    "Faltas": ("HF", "AF"),
+    "Corners": ("HC", "AC"),
+    "Tarjetas Amarillas": ("HY", "AY"),
+    "Tarjetas Rojas": ("HR", "AR"),
+}
+
+class State(rx.State):
+    """Estado de la aplicación de predicción de fútbol."""
+    
+    # Estados de UI
+    mensaje: str = "Presiona para descargar datos reales ⚽"
+    datos_cargados: bool = False
+    loading: bool = False
+    progreso: int = 0
+    info_datos: str = ""
+    
+    # Listas de datos
+    todas_ligas: List[str] = list(LEAGUES.values())
+    ligas_disponibles: List[str] = []
+    
+    # Selectores
+    liga_seleccionada: str = ""
+    equipos_disponibles: List[str] = []
+    equipo_local: str = ""
+    equipo_visitante: str = ""
+    num_equipos: int = 0
+    ambos_equipos_seleccionados: bool = False
+    
+    # Predicciones
+    haciendo_prediccion: bool = False
+    predicciones: Dict[str, Dict[str, float]] = {}
+    lista_predicciones: List[str] = []
+    precisiones_enteras: Dict[str, int] = {}
+    
+    # Datos
+    dfs: Dict[str, pd.DataFrame] = {}
+    ligas_info: List[Dict[str, Any]] = []
+    modelos: Dict[str, Dict[str, Any]] = {}
+    precisiones_modelos: Dict[str, Dict[str, float]] = {}
+    
+    # Estadísticas del sistema
+    num_ligas: int = 0
+    num_partidos: int = 0
+    num_modelos: int = 0
+
+    async def descargar_datos_reales(self):
+        """Descargar datos y entrenar modelos."""
+        self.loading = True
+        self.mensaje = "🔄 Conectando con football-data.co.uk..."
+        self.progreso = 20
+        
+        try:
+            await asyncio.sleep(0.5)
+            
+            # Descargar datos
+            self.mensaje = "📥 Descargando archivo Excel..."
+            self.progreso = 40
+            dfs = await self.descargar_excel_con_cache()
+            
+            if not dfs:
+                self.mensaje = "❌ Error al descargar datos"
+                return
+            
+            self.dfs = dfs
+            
+            # Entrenar modelos
+            self.mensaje = "🤖 Entrenando modelos ML..."
+            self.progreso = 60
+            self.entrenar_modelos()
+            
+            # Actualizar UI
+            self.ligas_disponibles = self.get_ligas_disponibles()
+            self.ligas_info = self.get_ligas_info_list()
+            
+            # Calcular estadísticas
+            self.num_ligas = len(self.dfs)
+            self.num_partidos = sum(len(df) for df in self.dfs.values())
+            self.num_modelos = sum(len(m) for m in self.modelos.values())
+            self.info_datos = self.get_info_datos()
+            
+            if self.ligas_disponibles:
+                self.liga_seleccionada = self.ligas_disponibles[0]
+                self.actualizar_equipos()
+            
+            self.progreso = 100
+            self.mensaje = "✅ ¡Sistema listo!"
+            self.datos_cargados = True
+            
+        except Exception as e:
+            self.mensaje = f"❌ Error: {str(e)}"
+        finally:
+            self.loading = False
+
+    def entrenar_modelos(self):
+        """Entrenar modelos RandomForest."""
+        self.modelos = {}
+        self.precisiones_modelos = {}
+        
+        for league_code, df in self.dfs.items():
+            if league_code not in LEAGUES:
+                continue
+            
+            modelos_liga = {}
+            precisiones_liga = {}
+            
+            for stat, (col_l, col_v) in STATS_TO_PREDICT.items():
+                if col_l not in df.columns or col_v not in df.columns:
+                    continue
+                
+                try:
+                    # Preparar datos
+                    X_df = df[[col_l, col_v]].dropna()
+                    if len(X_df) < 10:
+                        continue
+                    
+                    y = (X_df[col_l] + X_df[col_v]).values
+                    X = X_df.values
+                    
+                    # Entrenar modelo
+                    X_train, X_test, y_train, y_test = train_test_split(
+                        X, y, test_size=0.2, random_state=42
+                    )
+                    
+                    if len(X_train) < 5:
+                        continue
+                    
+                    model = RandomForestRegressor(n_estimators=50, random_state=42)
+                    model.fit(X_train, y_train)
+                    
+                    # Evaluar
+                    pred = model.predict(X_test)
+                    mae = mean_absolute_error(y_test, pred)
+                    mean_y = np.mean(y_test) if len(y_test) > 0 else 1.0
+                    accuracy = max(0, min(100, (1 - mae / mean_y) * 100)) if mean_y > 0 else 0
+                    
+                    modelos_liga[stat] = model
+                    precisiones_liga[stat] = accuracy
+                    
+                except Exception:
+                    continue
+            
+            if modelos_liga:
+                self.modelos[league_code] = modelos_liga
+                self.precisiones_modelos[league_code] = precisiones_liga
+
+    async def predecir_partido(self):
+        """Realizar predicción para el partido seleccionado."""
+        if not self.ambos_equipos_seleccionados:
+            return
+            
+        self.haciendo_prediccion = True
+        self.predicciones = {}
+        self.lista_predicciones = []
+        self.precisiones_enteras = {}
+        
+        try:
+            # Encontrar código de liga
+            codigo_liga = next((c for c, n in LEAGUES.items() if n == self.liga_seleccionada), None)
+            if not codigo_liga or codigo_liga not in self.dfs:
+                return
+                
+            df = self.dfs[codigo_liga]
+            
+            # Calcular promedios
+            stats_locales = {}
+            stats_visitantes = {}
+            
+            for stat, (col_l, col_v) in STATS_TO_PREDICT.items():
+                if col_l in df.columns and col_v in df.columns:
+                    avg_local = df[df['HomeTeam'] == self.equipo_local][col_l].mean()
+                    avg_visitante = df[df['AwayTeam'] == self.equipo_visitante][col_v].mean()
+                    
+                    stats_locales[stat] = avg_local if not pd.isna(avg_local) else 0
+                    stats_visitantes[stat] = avg_visitante if not pd.isna(avg_visitante) else 0
+            
+            # Hacer predicciones
+            if codigo_liga in self.modelos:
+                for stat, model in self.modelos[codigo_liga].items():
+                    if stat in stats_locales and stat in stats_visitantes:
+                        try:
+                            prediccion = model.predict([[stats_locales[stat], stats_visitantes[stat]]])[0]
+                            precision = self.precisiones_modelos[codigo_liga].get(stat, 0)
+                            
+                            self.predicciones[stat] = {
+                                'prediccion': round(prediccion, 1),
+                                'precision': round(precision, 1),
+                                'local': round(stats_locales[stat], 1),
+                                'visitante': round(stats_visitantes[stat], 1)
+                            }
+                            self.lista_predicciones.append(stat)
+                            self.precisiones_enteras[stat] = int(precision)
+                        except:
+                            continue
+                            
+        except Exception as e:
+            logger.error(f"Error en predicción: {e}")
+        finally:
+            self.haciendo_prediccion = False
+
+    def on_liga_change(self, value: str):
+        """Cuando cambia la liga seleccionada."""
+        self.liga_seleccionada = value
+        self.actualizar_equipos()
+        self.predicciones = {}
+        self.lista_predicciones = []
+        self.precisiones_enteras = {}
+
+    def on_equipo_change(self, value: str, tipo: str):
+        """Cuando cambia un equipo."""
+        if tipo == "local":
+            self.equipo_local = value
+        else:
+            self.equipo_visitante = value
+            
+        self.ambos_equipos_seleccionados = bool(self.equipo_local and self.equipo_visitante)
+        self.predicciones = {}
+        self.lista_predicciones = []
+        self.precisiones_enteras = {}
+
+    def actualizar_equipos(self):
+        """Actualizar lista de equipos disponibles."""
+        if not self.liga_seleccionada:
+            return
+            
+        codigo_liga = next((c for c, n in LEAGUES.items() if n == self.liga_seleccionada), None)
+        if not codigo_liga or codigo_liga not in self.dfs:
+            return
+            
+        df = self.dfs[codigo_liga]
+        equipos_local = df['HomeTeam'].dropna().unique() if 'HomeTeam' in df.columns else []
+        equipos_visitante = df['AwayTeam'].dropna().unique() if 'AwayTeam' in df.columns else []
+        
+        todos_equipos = sorted(set(equipos_local) | set(equipos_visitante))
+        self.equipos_disponibles = todos_equipos
+        self.num_equipos = len(todos_equipos)
+
+    async def descargar_excel_con_cache(self, cache_secs=3600):
+        """Descargar Excel con cache."""
+        cache_file = os.path.join(DATA_CACHE_DIR, "fut_data.xlsx")
+        
+        # Verificar cache
+        if os.path.exists(cache_file):
+            age = time.time() - os.path.getmtime(cache_file)
+            if age < cache_secs:
+                try:
+                    return pd.read_excel(cache_file, sheet_name=None)
+                except Exception:
+                    pass
+        
+        # Descargar
+        try:
+            resp = requests.get(DATA_URL, timeout=30)
+            resp.raise_for_status()
+            
+            with open(cache_file, "wb") as f:
+                f.write(resp.content)
+                
+            return pd.read_excel(BytesIO(resp.content), sheet_name=None)
+            
+        except Exception:
+            if os.path.exists(cache_file):
+                try:
+                    return pd.read_excel(cache_file, sheet_name=None)
+                except Exception:
+                    return {}
+            return {}
+
+    def get_ligas_disponibles(self):
+        """Obtener ligas con datos."""
+        return [LEAGUES[lc] for lc in self.dfs.keys() if lc in LEAGUES]
+
+    def get_ligas_info_list(self):
+        """Obtener información de ligas."""
+        return [{
+            'nombre': LEAGUES[lc],
+            'partidos': len(df),
+            'temporada': "2024-2025",
+            'codigo': lc,
+            'tiene_goles': 'FTHG' in df.columns and 'FTAG' in df.columns
+        } for lc, df in self.dfs.items() if lc in LEAGUES]
+
+    def get_info_datos(self):
+        """Obtener info general de datos."""
+        if not self.dfs:
+            return "No hay datos"
+            
+        return f"""Datos cargados: {self.num_ligas} ligas
+Total partidos: {self.num_partidos}
+Modelos entrenados: {self.num_modelos}"""
+
+# COMPONENTES UI
+def selector_liga() -> rx.Component:
+    return rx.vstack(
+        rx.heading("⚽ Seleccionar Liga", size="5"),
+        rx.select(
+            State.ligas_disponibles,
+            placeholder="Elige una liga...",
+            value=State.liga_seleccionada,
+            on_change=State.on_liga_change,
+            width="100%",
+            max_width="300px",
+        ),
+        rx.cond(
+            State.liga_seleccionada,
+            rx.vstack(
+                rx.text(f"Liga: {State.liga_seleccionada}", font_weight="bold", color="green"),
+                rx.text(f"Equipos: {State.num_equipos}", size="3"),
+                spacing="2",
+            ),
+            rx.text("Selecciona una liga", color="gray", size="3"),
+        ),
+        spacing="3",
+        width="100%",
+        align="center",
+    )
+
+def selector_equipos() -> rx.Component:
+    return rx.vstack(
+        rx.heading("👥 Seleccionar Equipos", size="5"),
+        rx.hstack(
+            rx.vstack(
+                rx.text("Equipo Local:", font_weight="bold", color="green"),
+                rx.select(
+                    State.equipos_disponibles,
+                    placeholder="Local...",
+                    value=State.equipo_local,
+                    on_change=lambda v: State.on_equipo_change(v, "local"),
+                    width="100%",
+                    focus_border_color="green",
+                ),
+                spacing="2",
+                width="100%"
+            ),
+            rx.vstack(
+                rx.text("Equipo Visitante:", font_weight="bold", color="red"),
+                rx.select(
+                    State.equipos_disponibles,
+                    placeholder="Visitante...",
+                    value=State.equipo_visitante,
+                    on_change=lambda v: State.on_equipo_change(v, "visitante"),
+                    width="100%",
+                    focus_border_color="red",
+                ),
+                spacing="2",
+                width="100%"
+            ),
+            spacing="4",
+            width="100%",
+        ),
+        rx.cond(
+            State.ambos_equipos_seleccionados,
+            rx.box(
+                rx.text(
+                    f"⚽ {State.equipo_local} vs {State.equipo_visitante}", 
+                    size="4", 
+                    font_weight="bold",
+                    color="blue",
+                    text_align="center"
+                ),
+                padding="1em",
+                background="blue.50",
+                border_radius="8px",
+                width="100%"
+            ),
+            rx.text(
+                "Selecciona ambos equipos para predecir", 
+                size="3", 
+                color="gray",
+                text_align="center"
+            ),
+        ),
+        spacing="3",
+        width="100%",
+        align="center",
+    )
+
+def tarjeta_prediccion(stat: str) -> rx.Component:
+    """Componente de tarjeta de predicción con diseño mejorado."""
+    return rx.cond(
+        State.predicciones[stat],
+        rx.card(
+            rx.vstack(
+                rx.heading(stat, size="4", color="blue", text_align="center"),
+                rx.divider(),
+                rx.hstack(
+                    rx.vstack(
+                        rx.text("LOCAL", size="1", color="gray", font_weight="bold"),
+                        rx.text(
+                            State.predicciones[stat]['local'], 
+                            size="5", 
+                            font_weight="bold",
+                            color="green"
+                        ),
+                        spacing="1",
+                        align="center",
+                        width="100%"
+                    ),
+                    rx.vstack(
+                        rx.text("PRED", size="1", color="gray", font_weight="bold"),
+                        rx.text(
+                            rx.cond(
+                                State.predicciones[stat]['prediccion'],
+                                f"🎯 {State.predicciones[stat]['prediccion']}",
+                                "N/A"
+                            ),
+                            size="6", 
+                            color="blue", 
+                            font_weight="bold"
+                        ),
+                        spacing="1",
+                        align="center",
+                        width="100%"
+                    ),
+                    rx.vstack(
+                        rx.text("VISIT", size="1", color="gray", font_weight="bold"),
+                        rx.text(
+                            State.predicciones[stat]['visitante'], 
+                            size="5", 
+                            font_weight="bold",
+                            color="red"
+                        ),
+                        spacing="1",
+                        align="center",
+                        width="100%"
+                    ),
+                    spacing="3",
+                    justify="center",
+                    width="100%"
+                ),
+                rx.vstack(
+                    rx.progress(
+                        value=State.precisiones_enteras[stat],
+                        width="100%",
+                        color_scheme="green"
+                    ),
+                    rx.hstack(
+                        rx.text("Precisión:", size="2", color="gray"),
+                        rx.text(
+                            f"{State.predicciones[stat]['precision']}%", 
+                            size="2", 
+                            color="green",
+                            font_weight="bold"
+                        ),
+                        spacing="1",
+                        justify="center",
+                        width="100%"
+                    ),
+                    spacing="2",
+                    width="100%",
+                    align="center"
+                ),
+                spacing="3",
+                align="center",
+                width="100%"
+            ),
+            width="100%",
+            height="100%",
+            border="2px solid #e2e8f0",
+            box_shadow="lg",
+            background="white",
+            _hover={
+                "box_shadow": "xl",
+                "transform": "translateY(-2px)",
+                "transition": "all 0.3s ease"
+            }
+        )
+    )
+
+def panel_predicciones() -> rx.Component:
+    """Panel de predicciones con cuadrícula."""
+    return rx.vstack(
+        rx.heading("🤖 Predicciones del Partido", size="5", margin_bottom="1em"),
+        
+        rx.cond(
+            State.haciendo_prediccion,
+            rx.vstack(
+                rx.spinner(size="3"),
+                rx.text("Calculando predicciones...", size="3", color="gray"),
+                spacing="3",
+                align="center",
+                height="200px"
+            ),
+            rx.cond(
+                State.lista_predicciones,
+                rx.grid(
+                    rx.foreach(
+                        State.lista_predicciones,
+                        tarjeta_prediccion
+                    ),
+                    columns="3",
+                    spacing="4",
+                    width="100%",
+                    margin_bottom="2em"
+                ),
+                rx.cond(
+                    State.ambos_equipos_seleccionados,
+                    rx.vstack(
+                        rx.text("📊 Listo para predecir", size="4", color="gray", font_weight="bold"),
+                        rx.text("Haz clic en el botón para generar predicciones", size="3", color="gray"),
+                        rx.button(
+                            "🎯 Predecir Resultado",
+                            on_click=State.predecir_partido,
+                            color_scheme="purple",
+                            size="4",
+                            margin_top="1em"
+                        ),
+                        spacing="3",
+                        align="center",
+                        height="200px",
+                        justify="center"
+                    ),
+                    rx.vstack(
+                        rx.text("⚽ Selecciona ambos equipos", size="4", color="gray", font_weight="bold"),
+                        rx.text("Elige local y visitante para habilitar predicciones", size="3", color="gray"),
+                        spacing="3",
+                        align="center",
+                        height="200px",
+                        justify="center"
+                    )
+                )
+            )
+        ),
+        spacing="4",
+        width="100%",
+    )
+
+def info_sistema() -> rx.Component:
+    """Información del sistema."""
+    return rx.box(
+        rx.vstack(
+            rx.heading("📊 Sistema de Predicción", size="5"),
+            rx.grid(
+                rx.vstack(
+                    rx.text("Ligas", size="3", color="gray"),
+                    rx.text(State.num_ligas, size="4", font_weight="bold"),
+                    spacing="1",
+                    align="center"
+                ),
+                rx.vstack(
+                    rx.text("Partidos", size="3", color="gray"),
+                    rx.text(State.num_partidos, size="4", font_weight="bold"),
+                    spacing="1",
+                    align="center"
+                ),
+                rx.vstack(
+                    rx.text("Modelos", size="3", color="gray"),
+                    rx.text(State.num_modelos, size="4", font_weight="bold"),
+                    spacing="1",
+                    align="center"
+                ),
+                columns="3",
+                spacing="4",
+                width="100%"
+            ),
+            spacing="3",
+        ),
+        border="2px solid #e2e8f0",
+        padding="1.5em",
+        border_radius="12px",
+        width="100%",
+        background="linear-gradient(135deg, #f0f9ff 0%, #e6f7ff 100%)",
+        box_shadow="md"
+    )
+
+def index() -> rx.Component:
+    return rx.container(
+        rx.color_mode.button(position="top-right"),
+        rx.vstack(
+            rx.heading("🤖 Predictor de Fútbol", size="9"),
+            rx.text("Machine Learning para predicciones deportivas", size="5", color="gray"),
+            
+            rx.divider(),
+            
+            rx.text(State.mensaje, size="5", font_weight="bold"),
+            
+            rx.cond(
+                State.loading,
+                rx.vstack(
+                    rx.progress(value=State.progreso, width="100%", max_width="300px"),
+                    rx.text(f"Progreso: {State.progreso}%", size="3"),
+                    spacing="3",
+                    align="center"
+                )
+            ),
+            
+            rx.button(
+                "🚀 Cargar Datos y Modelos",
+                on_click=State.descargar_datos_reales,
+                color_scheme="green",
+                size="4",
+                is_disabled=State.loading,
+                width="100%",
+                max_width="300px"
+            ),
+            
+            rx.cond(
+                State.datos_cargados,
+                rx.vstack(
+                    rx.text("✅ ¡Sistema listo!", color="green", size="4"),
+                    
+                    selector_liga(),
+                    selector_equipos(),
+                    panel_predicciones(),
+                    
+                    rx.divider(),
+                    
+                    info_sistema(),
+                    
+                    spacing="6",
+                    align="center"
+                )
+            ),
+            
+            spacing="6",
+            justify="center",
+            min_height="85vh",
+            padding="2em",
+        ),
+        width="100%",
+        max_width="1200px",
+    )
+
+# App
+app = rx.App()
+app.add_page(index)
